@@ -1431,6 +1431,9 @@ function renderEvents(events) {
           </div>
           <div class="item-meta">${esc(e.message)}</div>
           <div class="item-meta">Host: ${esc(e.host_id)} · ${fmtAge(e.created_at)}</div>
+          ${Number.isSafeInteger(e.id) && e.id > 0
+            ? `<a href="${esc(buildLiveLink({event: `event:${e.id}`, host: e.host_id, organization: sessionState.organization?.id}, "#events"))}">View event in Live</a>`
+            : ""}
         </div>
       </div>`
     )
