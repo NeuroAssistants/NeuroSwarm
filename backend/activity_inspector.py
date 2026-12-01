@@ -543,11 +543,26 @@ def mask_evidence_paths(text):
     return _PATH_FIELDS.sub(_mask_evidence_path, text)
 
 
+
+# Commands that print environment values. Only the dumping forms count: `set -e`, `export PATH=...`,
+# `env VAR=1 make` and the words "set"/"env" inside a script or an argument run a command or change one value.
+_ENV_DUMP = re.compile(r"""(?imx)
+    (?:^|[;&|(\n]|\b(?:then|do|else|sudo(?:\s+-\S+)*))\s*      # where a command starts
+    (?: printenv\b
+      | env(?:\s+-0)?\s*(?=$|[;&|>)\n])                       # env alone (or -0): the whole environment
+      | set\s*(?=$|[;&|>)\n])                                 # set alone: every variable (POSIX shell and cmd.exe)
+      | (?:export|declare|typeset)\s+-p\b | export\s*(?=$|[;&|>)\n])
+      | declare\s+-x\b | compgen\s+-v\b
+      | (?:get-childitem|gci|dir|ls|get-item)\s+env:            # PowerShell's environment drive
+      | cat\s+\S*/proc/\S*/environ )
+""")
+
+
 def protected_command(command):
     """Suppress output when a command explicitly requests private files or environment values."""
     if not isinstance(command, str):
         return False
-    if "[protected file]" in command or re.search(r"(?i)(?:^|[;&|\s])(?:env|set|printenv|export)(?:$|[;&|\s])", command):
+    if "[protected file]" in command or _ENV_DUMP.search(command):
         return True
     # A web address is not a file: its secret query values are masked where it is shown, not the whole response.
     for field in _PATH_FIELDS.finditer(re.sub(r"(?i)https?://[^\s'\"<>|;&]*(?:&[^\s'\"<>|;&]*)*", " ", command)):
@@ -1163,21 +1178,34 @@ def _finish(card: dict[str, Any], steps: list[dict[str, Any]], edited: list[str]
 
     scope = _scope()
     base = card.get("current_folder") or card.get("workspace")
+    named: dict[int, str] = {}
     for step in steps:
         raw = step.pop("_shell", None)
         here = step.pop("_cwd", None)
+        if isinstance(supplied := step.pop("_raw_file", None), str) and supplied.strip():
+            named[id(step)] = supplied  # the tool named a file the reader may not share; say why it is missing
         if here and _CAPTURE is not None and scope.contains(clean_path(here)):
             step["cwd"] = clean_path(here)  # read by the journal to resolve relative paths and the command's folder
         if raw and not step.get("files") and step.get("category") in ("shell", "file_read", "file_edit"):
-            operands = [p for p in command_files(raw, here or base) if scope.contains(p)]
+            named_files = command_files(raw, here or base)
+            operands = [p for p in named_files if scope.contains(p)]
             if operands:
                 step["files"] = operands
                 step["file_basis"] = "recorded"  # named by the command; the command itself may not have used it
+            elif named_files and _CAPTURE is not None and not step.get("files_reason"):
+                step["files_reason"] = "outside_scope"  # it named files, none inside the shared folders
     for step in steps:
         if "files" in step:
+            had = bool(step["files"])
             step["files"] = [p for p in step["files"] if scope.contains(p)]
             step.setdefault("file_basis", "confirmed" if step["files"] and step.get("status", "completed") == "completed"
                             and step["category"] in ("file_edit", "file_read") else "recorded")
+            if had and not step["files"] and _CAPTURE is not None:
+                step.setdefault("files_reason", "outside_scope")
+        supplied = named.get(id(step))
+        if (supplied and _CAPTURE is not None and not step.get("files") and not step.get("files_reason")
+                and step.get("category") in ("file_read", "file_edit")):
+            step["files_reason"] = "protected" if is_sensitive_path(supplied) else "outside_scope"
 
     if _CAPTURE is not None and os.environ.get("SWARMCONTROL_SHARE_FILE_PREVIEWS") == "1":
         for step in steps:
@@ -2045,6 +2073,8 @@ def claude_sessions(limit: int = 6) -> list[dict[str, Any]]:
                             steps[-1]["label"] = command_kind(inp["command"])
                     if (name in CLAUDE_EDIT or name in CLAUDE_READ) and fp:
                         steps[-1]["files"] = [fp]
+                    elif (name in CLAUDE_EDIT or name in CLAUDE_READ) and raw_file:
+                        steps[-1]["_raw_file"] = raw_file
                     if (_CAPTURE is not None and isinstance(b.get("id"), str) and
                             (name in CLAUDE_READ or name == "Bash") and (any(
                                 os.environ.get(key) == "1" for key in ("SWARMCONTROL_SHARE_COMMAND_OUTPUT", "SWARMCONTROL_SHARE_FILE_PREVIEWS")
@@ -2408,12 +2438,16 @@ def hermes_sessions(limit: int = 6) -> list[dict[str, Any]]:
                                     step["category"] = "file_edit"
                                     if fp:
                                         step["files"] = [fp]
+                                    elif isinstance(raw_file, str):
+                                        step["_raw_file"] = raw_file
                                 elif tkey in HERMES_READ:
                                     kind = "read"
                                     step["category"] = "file_read"
                                     if fp:
                                         read.append(fp)
                                         step["files"] = [fp]
+                                    elif isinstance(raw_file, str):
+                                        step["_raw_file"] = raw_file
                                 elif tkey in HERMES_SHELL:
                                     kind = "shell"
                                     step["category"] = "shell"
@@ -2512,6 +2546,8 @@ def _pi_result(name, argument, message, timestamp, card):
                 and not re.match(r"^[a-zA-Z]+://", target) and not any(ord(c) < 32 for c in target)):
             path = _shared_file_target(target, card.get("current_folder") or card.get("workspace"))
         step = _step(name, _file_label(name, path) if path else "File path unavailable", timestamp)
+        if not path and argument:
+            step["_raw_file"] = argument
         if path:
             step["files"] = [path]
             if name == "read" and not failed:
@@ -2645,6 +2681,30 @@ AG_EDIT = {"write_file", "edit_file", "write_to_file", "replace_file_content", "
 AG_READ = {"read_file", "view_file", "view_image", "read_image", "list_dir"}
 
 
+_AG_STAMP = re.compile(r"^(?:Created|Completed) At: \S+$")
+
+
+def _antigravity_command_result(text: Any) -> tuple[str | None, int | None]:
+    """(output, exit code) from the GENERIC record that answers an Antigravity run_command call.
+
+    The record reads "Command exited with code N." then "Command output:" and the text (a long one is a preview
+    with its middle cut); "No output from the command." is an empty output. A command still running in the
+    background has no output yet. Anything else is not a command result: (None, None)."""
+    if not isinstance(text, str):
+        return None, None
+    body = "\n".join(line for line in text.replace("\r\n", "\n").split("\n") if not _AG_STAMP.match(line))
+    found = re.search(r"^Command exited with code (-?\d+)\.\s*$", body, re.M)
+    code = int(found.group(1)) if found else None
+    if re.search(r"^Tool is running as a background task", body, re.M) and found is None:
+        return None, None
+    marker = re.search(r"^Command output:[^\S\n]*\n?", body, re.M)
+    if marker:
+        return body[marker.end():].rstrip("\n"), code
+    if re.search(r"^No output from the command\.\s*$", body, re.M):
+        return "", code
+    return (None, code) if found else (None, None)
+
+
 def _antigravity_workspace(conv_id: str, base: Path | None = None) -> tuple[str, str]:
     """Working folder = first workspace URI, in the conversation's own metadata, that lies in a root.
 
@@ -2661,8 +2721,9 @@ def _antigravity_workspace(conv_id: str, base: Path | None = None) -> tuple[str,
                 conn.close()
             for raw in re.findall(rb"file://(/[\x21-\x7e]{1,300})", bytes(row[0] or b"") if row else b""):
                 for cut in range(len(raw), 0, -1):  # protobuf fields may be glued to the URI; try prefixes
-                    cand = raw[:cut].decode("utf-8", "ignore")
-                    if scope.contains(cand) and Path(cand).is_dir():
+                    # A file URI, not a path: "file:///C:/Users/a%20b" is C:\Users\a b on Windows (/C:/... is not a folder).
+                    cand = _codex_local_path("file://" + raw[:cut].decode("utf-8", "ignore"))
+                    if cand and scope.contains(cand) and Path(cand).is_dir():
                         return cand, "conversation metadata"
         except sqlite3.Error:
             pass
@@ -2708,6 +2769,7 @@ def antigravity_sessions(limit: int = 8) -> list[dict[str, Any]]:
                     plan = plan or _checklist(md.read_text(encoding="utf-8", errors="ignore")[:12000])
                 except OSError:
                     pass
+        awaiting: list[tuple[dict[str, Any], str] | None] = []
         for ln in _lines(d / ".system_generated/logs/transcript.jsonl"):
             try:
                 o = json.loads(ln)
@@ -2715,14 +2777,26 @@ def antigravity_sessions(limit: int = 8) -> list[dict[str, Any]]:
                 continue
             if not isinstance(o, dict):
                 continue
+            if o.get("type") == "GENERIC":
+                # Each tool call of the last planner response gets its result in one GENERIC record, in order.
+                if awaiting:
+                    entry = awaiting.pop(0)
+                    if entry is not None:
+                        output, code = _antigravity_command_result(o.get("content"))
+                        if output is not None or code is not None:
+                            entry[0].update(execution_detail(entry[1], output, code))
+                continue
             calls = o.get("tool_calls") or []
             if isinstance(calls, str):
                 continue
+            if calls:
+                awaiting = []
             if o.get("type") == "PLANNER_RESPONSE" and str(o.get("content") or "").strip():
                 card["what_done"] = redact(o["content"], 260)
                 plan = _checklist(o["content"]) or plan
                 card["model"] = _model(o.get("model") or card["model"])
             for c in calls:
+                awaiting.append(None)
                 if not isinstance(c, dict):
                     continue
                 name, args = str(c.get("name") or "tool"), c.get("args") or {}
@@ -2750,8 +2824,11 @@ def antigravity_sessions(limit: int = 8) -> list[dict[str, Any]]:
                     except ValueError:
                         raw_cmd = raw_cmd.strip('"')
                     steps[-1].update(execution_detail(raw_cmd, c.get("output"), c.get("exit_code")))
+                    awaiting[-1] = (steps[-1], raw_cmd)
                 if (name in AG_EDIT or name in AG_READ) and clean_path(fp):
                     steps[-1]["files"] = [clean_path(fp)]
+                elif (name in AG_EDIT or name in AG_READ) and raw_file:
+                    steps[-1]["_raw_file"] = raw_file
         card["plan"] = plan[:12]
         _provider(card)
         out.append(_finish(card, steps, edited, read, delivered))
@@ -2817,6 +2894,8 @@ def _opencode_activity(card: dict[str, Any], rows: list[sqlite3.Row], source: st
         step["status"] = status
         raw_path = row["path"]
         safe = _recorded_file(raw_path, card) if status == "completed" else ""
+        if not safe and status == "completed" and isinstance(raw_path, str):
+            step["_raw_file"] = raw_path
         if safe:
             (read if name == "read" else edited).append(safe)
             step["files"] = [safe]

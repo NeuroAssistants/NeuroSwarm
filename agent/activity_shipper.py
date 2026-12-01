@@ -351,11 +351,26 @@ def _mask_evidence_path(match):
     return token
 
 
+
+# Commands that print environment values. Only the dumping forms count: `set -e`, `export PATH=...`,
+# `env VAR=1 make` and the words "set"/"env" inside a script or an argument run a command or change one value.
+_ENV_DUMP = re.compile(r"""(?imx)
+    (?:^|[;&|(\n]|\b(?:then|do|else|sudo(?:\s+-\S+)*))\s*      # where a command starts
+    (?: printenv\b
+      | env(?:\s+-0)?\s*(?=$|[;&|>)\n])                       # env alone (or -0): the whole environment
+      | set\s*(?=$|[;&|>)\n])                                 # set alone: every variable (POSIX shell and cmd.exe)
+      | (?:export|declare|typeset)\s+-p\b | export\s*(?=$|[;&|>)\n])
+      | declare\s+-x\b | compgen\s+-v\b
+      | (?:get-childitem|gci|dir|ls|get-item)\s+env:            # PowerShell's environment drive
+      | cat\s+\S*/proc/\S*/environ )
+""")
+
+
 def protected_command(command):
     """Suppress output when a command explicitly requests private files or environment values."""
     if not isinstance(command, str):
         return False
-    if "[protected file]" in command or re.search(r"(?i)(?:^|[;&|\s])(?:env|set|printenv|export)(?:$|[;&|\s])", command):
+    if "[protected file]" in command or _ENV_DUMP.search(command):
         return True
     for field in _PATH_FIELDS.finditer(command):
         token = field.group().rstrip(".,:")
