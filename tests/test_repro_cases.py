@@ -715,7 +715,11 @@ class ReproCasesBrowserTests(unittest.TestCase):
             self.assertIsNone(p.eval("window.__rc_xss ?? null"))
             self.assertIn("checkout", p.eval("document.getElementById('rc-failed-list').textContent").lower())
 
-            # Click "Convert to repro case"
+            # Navigate as an operator would and wait for the section's arrival
+            # animation before clicking. Loading panels above it can move the button.
+            p.click('.section-nav a[href="#repro-cases"]')
+            p.wait("location.hash === '#repro-cases' && !document.querySelector('#repro-cases.is-arriving')", 5)
+            p.settled("#rc-failed-list [data-rc-convert]")
             p.click("#rc-failed-list [data-rc-convert]")
             p.wait("Boolean(document.getElementById('rc-convert-form'))", 5)
             p.type("#rc-conv-title", "Checkout tax precision mismatch")
