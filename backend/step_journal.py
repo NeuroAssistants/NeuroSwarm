@@ -479,6 +479,8 @@ def evidence_reasons(context: dict[str, Any], step: dict[str, Any], category: st
         files_reason = step.get("files_reason") if step.get("files_reason") in REASONS else None
         if step.get("files"):
             files_reason = "outside_scope"  # the reader saw files, the journal may not share any of them
+        elif not files_reason and not step_scoped:
+            files_reason = "outside_scope"  # the step ran outside the shared folders: neither output nor files
         if files_reason:
             context["files_reason"] = files_reason
     web = _web_resource(step.get("web_resource"))

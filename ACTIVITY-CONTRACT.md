@@ -109,8 +109,8 @@ Each step's event metadata may carry `output_reason` and `files_reason`, from a 
 |---|---|
 | `empty_output` | The command ran and printed nothing. |
 | `capture_disabled` | The machine does not share command output (`SWARMCONTROL_SHARE_COMMAND_OUTPUT`). |
-| `outside_scope` | The command ran, or named a file, outside the folders this journal may share. |
-| `protected` | The command asked for credential files or the environment; its output is never kept. |
+| `outside_scope` | The command ran, or named a file, outside the folders this journal may share. A read or edit of such a file, or any file step that ran outside them, says so in `files_reason`. |
+| `protected` | The command asked for credential files or printed the environment (`env`, `printenv`, `set` or `export` alone, `export -p`, `declare -x`, PowerShell `Env:`); its output is never kept. `set -e`, `export NAME=value` and `env NAME=value cmd` are not protected. A read or edit of a credential file says so in `files_reason`. |
 | `not_recorded` | The runtime did not report an output for this call. |
 | `no_file_target` | The command names no file (`git status`, `python3 -c`, `curl https://…`). |
 
@@ -127,7 +127,7 @@ HTTP fields per agent runtime (verified by `tests/test_http_all_adapters.py` wit
 | Codex CLI | ✓ | ✓ |
 | Claude Code | ✓ | — (its Bash result has no exit code) |
 | OpenCode | ✓ | ✓ (`state.metadata.exit`) |
-| Antigravity | ✓ when the transcript records the command output | ✓ when recorded |
+| Antigravity | ✓ from the GENERIC record that follows each call (`Command output:`); a background task has no result yet (`not_recorded`) | ✓ (`Command exited with code N.`) |
 | Hermes Agent | ✓ | ✓ when the tool result includes `exit_code` |
 | Pi Coding Agent | ✓ | ✓ (`details.exitCode`) |
 

@@ -7,7 +7,7 @@ both hops in order, the final 401 with its response excerpt, and the process exi
 the fixture changed must show the same, without fetching the address again. Chromium renders the chain in Live.
 
 Fields a runtime does not record (documented in ACTIVITY-CONTRACT.md 6.4): Claude Code reports no exit code for Bash,
-Hermes and Antigravity report the exit code only when their tool result includes it.
+Hermes reports the exit code only when its tool result includes it; Antigravity writes it in the result record.
 """
 from __future__ import annotations
 
@@ -136,9 +136,12 @@ class HttpAcrossRuntimes(unittest.TestCase):
     def antigravity(self):
         conv = "c0ffee00-0000-4000-8000-0000000000aa"
         t = self.home / ".gemini/antigravity-acp/brain" / conv / ".system_generated/logs/transcript.jsonl"
+        # Antigravity's real layout: the call in the planner response, its result in the GENERIC record after it.
         append(t, [{"type": "PLANNER_RESPONSE", "content": "working", "created_at": stamp(1), "model": "gemini-x",
-                    "tool_calls": [{"name": "run_command", "args": {"CommandLine": json.dumps(self.command), "toolSummary": "Call the API"},
-                                    "output": self.output, "exit_code": self.code}]}])
+                    "tool_calls": [{"name": "run_command", "args": {"CommandLine": json.dumps(self.command), "toolSummary": "Call the API"}}]},
+                   {"type": "GENERIC", "source": "MODEL", "status": "DONE", "created_at": stamp(2),
+                    "content": f"Created At: {stamp(1)}\nCompleted At: {stamp(2)}\nCommand exited with code {self.code}.\n\n"
+                               f"Command output:\n{self.output}"}])
         convdb = self.home / ".gemini/antigravity-acp/conversations" / f"{conv}.db"
         convdb.parent.mkdir(parents=True, exist_ok=True)
         with sqlite3.connect(convdb) as c:
