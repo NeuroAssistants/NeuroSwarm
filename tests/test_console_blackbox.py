@@ -16,6 +16,7 @@ import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 
 if __package__:
     from .test_security import ServerHarness
@@ -62,6 +63,7 @@ async function render() {
     }
     return {
       sections,
+      eventLinks: Array.from(window.document.querySelectorAll('#events-list a'), a => a.getAttribute('href')),
       appVisible: !window.document.getElementById('app-view').classList.contains('hidden'),
       markerElements: window.document.querySelectorAll('qa-note').length
     };
@@ -270,6 +272,15 @@ class BlackBoxGLMTests(ServerHarness):
         rendered = json.loads(result.stdout)
         self.assertTrue(rendered["appVisible"])
         self.assertEqual(rendered["markerElements"], 0)
+        href, = rendered["eventLinks"]
+        event, = page["responses"]["/api/v1/overview"]["events"]
+        organization = page["responses"]["/api/v1/auth/me"]["organization"]["id"]
+        target = urlsplit(href)
+        self.assertEqual(target.path, "/live")
+        self.assertEqual(parse_qs(target.query), {
+            "event": [f"event:{event['id']}"], "host": [host],
+            "organization": [str(organization)], "from": ["/#events"],
+        })
         for section, values in (("hosts-list", (hostname, command)), ("events-list", (message,)),
                                 ("alerts-list", (hostname, command)), ("digest-bullets", (hostname, command))):
             for value in values:
