@@ -76,3 +76,7 @@ jobs:
         working-directory: tests
         shell: powershell
         run: python -m unittest test_pi_activity.PiLiveTests -v
+      - name: Check native Windows metrics and mounted project files
+        working-directory: tests
+        shell: powershell
+        run: python -m unittest test_windows_and_journal_scope_glm.WindowsVmFixesTests.test_native_windows_metrics_and_mounted_project_file -v

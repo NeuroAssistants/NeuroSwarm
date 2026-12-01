@@ -83,7 +83,11 @@ SKIP_WALK_DIRS = {
     "Crashpad",
     "dist",
     "build",
+    "AppData",
+    "Application Data",
+    "Local Settings",
 } | SENSITIVE_DIRS
+_SKIP_WALK_LOWER = {d.lower() for d in SKIP_WALK_DIRS}
 
 
 def is_sensitive_path(path_str: str) -> bool:
@@ -1783,7 +1787,7 @@ def _collect_workspaces(
             dirs[:] = sorted(
                 d
                 for d in dirs
-                if depth < 4 and d not in SKIP_WALK_DIRS and not d.startswith(".") and not is_sensitive_path(str(cur_p / d))
+                if depth < 4 and d not in SKIP_WALK_DIRS and d.lower() not in _SKIP_WALK_LOWER and not d.startswith(".") and not is_sensitive_path(str(cur_p / d))
             )
             for n in names:
                 if n.startswith("."):
@@ -1798,7 +1802,7 @@ def _collect_workspaces(
                 if not os.path.isfile(fp) or fp.is_symlink():
                     continue
                 total += 1
-                rel = str(fp.relative_to(root))
+                rel = fp.relative_to(root).as_posix()
                 folders[rel.split("/", 1)[0] if "/" in rel else "."] += 1
                 latest = max(latest, st.st_mtime)
                 full_str = str(fp.resolve())
