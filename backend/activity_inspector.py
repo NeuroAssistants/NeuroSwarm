@@ -32,6 +32,7 @@ import socket
 import sqlite3
 import stat
 import subprocess
+import sys
 import threading
 import time
 from collections import Counter
@@ -174,7 +175,8 @@ SENSITIVE_FILE = re.compile(
     r"(?:^|[._-])(?:secret|secrets|passwd|password|credential|credentials|api[_-]?key)(?:$|[._-])|"
     r"(?:^|[._-])token\.(?:txt|json|env|key|secret)$|oauth-token$)")
 SKIP_WALK_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv", ".cache", "Cache", "Code Cache",
-                  "GPUCache", "Crashpad", "dist", "build"} | SENSITIVE_DIRS
+                  "GPUCache", "Crashpad", "dist", "build", "AppData", "Application Data", "Local Settings"} | SENSITIVE_DIRS
+_SKIP_WALK_LOWER = {d.lower() for d in SKIP_WALK_DIRS}
 
 
 def is_sensitive_path(path: str) -> bool:
@@ -605,6 +607,12 @@ def execution_detail(command, output, code):
         sha = recorded_commit(command, output, code)
         if sha:
             info["git_commit"] = sha
+    # Authorize a read from a private working directory only when the complete
+    # command identifies a single absolute operand. File attribution alone is
+    # insufficient for scripts, pipelines and compound commands.
+    words = _literal_shell_words(command) if isinstance(command, str) else []
+    if len(words) == 2 and words[0] in ("cat", "/bin/cat", "/usr/bin/cat") and Path(words[1]).is_absolute():
+        info["_literal_read_operand"] = words[1]
     share_commands = os.environ.get("SWARMCONTROL_SHARE_COMMANDS") == "1"
     share_output = os.environ.get("SWARMCONTROL_SHARE_COMMAND_OUTPUT") == "1"
     protected = protected_command(command)
@@ -1192,6 +1200,12 @@ def _finish(card: dict[str, Any], steps: list[dict[str, Any]], edited: list[str]
             if operands:
                 step["files"] = operands
                 step["file_basis"] = "recorded"  # named by the command; the command itself may not have used it
+                if len(operands) < len(named_files) and _CAPTURE is not None:
+                    step.pop("command", None)
+                    step.pop("command_input", None)
+                    step.pop("command_output", None)
+                    if step.get("output_reason") not in ("capture_disabled", "protected"):
+                        step["output_reason"] = "outside_scope"
             elif named_files and _CAPTURE is not None and not step.get("files_reason"):
                 step["files_reason"] = "outside_scope"  # it named files, none inside the shared folders
     for step in steps:
@@ -1202,6 +1216,9 @@ def _finish(card: dict[str, Any], steps: list[dict[str, Any]], edited: list[str]
                             and step["category"] in ("file_edit", "file_read") else "recorded")
             if had and not step["files"] and _CAPTURE is not None:
                 step.setdefault("files_reason", "outside_scope")
+        operand = step.pop("_literal_read_operand", None)
+        if operand and step.get("files") == [operand]:
+            step["literal_file_read"] = True
         supplied = named.get(id(step))
         if (supplied and _CAPTURE is not None and not step.get("files") and not step.get("files_reason")
                 and step.get("category") in ("file_read", "file_edit")):
@@ -1241,7 +1258,7 @@ def _finish(card: dict[str, Any], steps: list[dict[str, Any]], edited: list[str]
     card["what_done"] = readable(card["what_done"])
     if not card["what_done"]:
         card["what_done"] = "No written summary in the latest part of this session."
-    private_fields = {"command_input", "command_output", "exit_code", "output_truncated", "image_previews", "text_previews",
+    private_fields = {"literal_file_read", "command_input", "command_output", "exit_code", "output_truncated", "image_previews", "text_previews",
                       "native_call_ref", "git_commit"}
     shown = [{k: v for k, v in s.items() if k not in private_fields} for s in steps[-10:]]
     card["steps"] = shown
@@ -2514,6 +2531,22 @@ def hermes_sessions(limit: int = 6) -> list[dict[str, Any]]:
     return out
 
 
+def _wsl_mount_to_windows(target: str, base: Any) -> str:
+    """Translate `/mnt/<drive>/...` to `<DRIVE>:/...` when the session's folder is a Windows drive path."""
+    base_str = str(base or "")
+    if not re.match(r"^[A-Za-z]:[\\/]", base_str):
+        return target
+    m = re.match(r"^/mnt/([a-zA-Z])(?:/(.*))?$", target)
+    if not m:
+        return target
+    drive = m.group(1).upper()
+    rest = (m.group(2) or "").replace("\\", "/")
+    if any(part == ".." for part in rest.split("/")):
+        return target
+    sep = "\\" if os.name == "nt" else "/"
+    return f"{drive}:{sep}" + (rest.replace("/", sep) if rest else "")
+
+
 def _pi_result(name, argument, message, timestamp, card):
     failed = message["isError"]
     if name == "bash":
@@ -2544,7 +2577,9 @@ def _pi_result(name, argument, message, timestamp, card):
         path = ""
         if (target and target == target.strip() and target[0] not in "~\"'" and target[-1] not in "\"'"
                 and not re.match(r"^[a-zA-Z]+://", target) and not any(ord(c) < 32 for c in target)):
-            path = _shared_file_target(target, card.get("current_folder") or card.get("workspace"))
+            base_folder = card.get("current_folder") or card.get("workspace")
+            target = _wsl_mount_to_windows(target, base_folder)
+            path = _shared_file_target(target, base_folder)
         step = _step(name, _file_label(name, path) if path else "File path unavailable", timestamp)
         if not path and argument:
             step["_raw_file"] = argument
@@ -2986,18 +3021,31 @@ HARNESSES = [
 
 
 def harnesses() -> list[dict[str, Any]]:
-    try:
-        ps = subprocess.run(["ps", "-eo", "comm=,pcpu=,rss="], capture_output=True, text=True, timeout=3).stdout
-    except (OSError, subprocess.SubprocessError):
-        ps = ""
     procs = []
-    for line in ps.splitlines():
-        parts = line.rsplit(None, 2)
-        if len(parts) == 3:
-            try:
-                procs.append((parts[0].strip().lower(), float(parts[1]), int(parts[2])))
-            except ValueError:
-                continue
+    if sys.platform == "win32":
+        import csv
+        import io
+        try:
+            raw_tl = subprocess.run(["tasklist", "/FO", "CSV", "/NH"], capture_output=True, text=True, timeout=4).stdout
+        except (OSError, subprocess.SubprocessError):
+            raw_tl = ""
+        for row in csv.reader(io.StringIO(raw_tl)):
+            if len(row) >= 5:
+                comm = Path(row[0].strip()).name.lower().removesuffix(".exe")
+                mem_digits = re.sub(r"[^0-9]", "", row[4])
+                procs.append((comm, 0.0, int(mem_digits) if mem_digits else 0))
+    else:
+        try:
+            ps = subprocess.run(["ps", "-eo", "comm=,pcpu=,rss="], capture_output=True, text=True, timeout=3).stdout
+        except (OSError, subprocess.SubprocessError):
+            ps = ""
+        for line in ps.splitlines():
+            parts = line.rsplit(None, 2)
+            if len(parts) == 3:
+                try:
+                    procs.append((parts[0].strip().lower().removesuffix(".exe"), float(parts[1]), int(parts[2])))
+                except ValueError:
+                    continue
     known: dict[str, list[str]] = {}
     for adapter in _scope().adapters:  # e.g. versions from a host app's managed runtimes
         try:
@@ -3009,6 +3057,8 @@ def harnesses() -> list[dict[str, Any]]:
     specs = list(HARNESSES)
     for adapter in _scope().adapters:
         specs = list(getattr(adapter, "HARNESSES", [])) + specs
+    if sys.platform == "win32" and not any(s[0] == "openbot" for s in specs):
+        specs.insert(0, ("openbot", "OpenBot", ["openbot", "cua-driver"], None))
     for hid, name, names, rt in specs:
         versions = known.get(rt or "", [])
         mine = [p for p in procs if p[0] in names]
@@ -3020,6 +3070,13 @@ def harnesses() -> list[dict[str, Any]]:
                     "cpu_pct": round(sum(p[1] for p in mine), 1), "rss_mb": round(sum(p[2] for p in mine) / 1024, 1),
                     "evidence": ([f"runtime {rt}@{versions[-1]}"] if versions else []) +
                                 ([f"binary {binary}"] if binary else []) + ([f"{len(mine)} process(es)"] if mine else [])})
+    pi_dir = Path(os.environ.get("PI_CODING_AGENT_DIR") or HOME / ".pi/agent").expanduser() / "sessions"
+    if pi_dir.is_dir() and not any(h["id"] == "pi" for h in out):
+        pi_bin = shutil.which("pi")
+        out.append({"id": "pi", "name": "Pi Coding Agent", "version": "",
+                    "status": "installed" if pi_bin else "configured", "process_count": 0,
+                    "cpu_pct": 0.0, "rss_mb": 0.0,
+                    "evidence": ["profile sessions"] + ([f"binary {pi_bin}"] if pi_bin else [])})
     return out
 
 
@@ -3050,8 +3107,8 @@ def workspaces(max_files: int = 600) -> list[dict[str, Any]]:
         for cur, dirs, names in os.walk(path):
             cur_p = Path(cur)
             depth = len(cur_p.parts) - base_depth
-            dirs[:] = sorted(d for d in dirs if depth < 5 and d not in SKIP_WALK_DIRS and not d.startswith(".")
-                             and not is_sensitive_path(str(cur_p / d)))
+            dirs[:] = sorted(d for d in dirs if depth < 5 and d not in SKIP_WALK_DIRS and d.lower() not in _SKIP_WALK_LOWER
+                             and not d.startswith(".") and not is_sensitive_path(str(cur_p / d)))
             for n in names:
                 fp = cur_p / n
                 if n.startswith(".") or is_sensitive_path(str(fp)):
@@ -3063,7 +3120,7 @@ def workspaces(max_files: int = 600) -> list[dict[str, Any]]:
                 if not os.path.isfile(fp) or fp.is_symlink():
                     continue
                 total += 1
-                rel = str(fp.relative_to(path))
+                rel = fp.relative_to(path).as_posix()
                 folders[rel.split("/", 1)[0] if "/" in rel else "."] += 1
                 latest = max(latest, st.st_mtime)
                 files.append({"path": str(fp), "rel_path": rel, "size_kb": round(st.st_size / 1024, 1),

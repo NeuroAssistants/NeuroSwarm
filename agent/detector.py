@@ -104,7 +104,7 @@ HARNESS_SPECS = [
         "bins": [],
         "proc_names": [],
         "dirs": [],
-        "runtime_keys": [],
+        "runtime_keys": ["pi"],
         "systemd_prefixes": [],
         "profile": ("PI_CODING_AGENT_DIR", "~/.pi/agent", "sessions", "directory", "pi"),
     },
@@ -252,7 +252,126 @@ def _read_host_mem_mb() -> tuple[float, float]:
     return 0.0, 0.0
 
 
+_WIN_EPOCH_100NS = 116_444_736_000_000_000  # 100-ns intervals between 1601-01-01 and 1970-01-01 UTC
+_WIN_PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+_WIN_CPU_PREV: dict[int, tuple[int, float]] = {}
+_WIN_SYS_PREV: tuple[int, int] | None = None
+
+
+class _WIN_FILETIME(ctypes.Structure):
+    _fields_ = [("dwLowDateTime", ctypes.c_ulong), ("dwHighDateTime", ctypes.c_ulong)]
+
+
+class _WIN_PROCESS_MEMORY_COUNTERS(ctypes.Structure):
+    _fields_ = [
+        ("cb", ctypes.c_ulong),
+        ("PageFaultCount", ctypes.c_ulong),
+        ("PeakWorkingSetSize", ctypes.c_size_t),
+        ("WorkingSetSize", ctypes.c_size_t),
+        ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+        ("QuotaPagedPoolUsage", ctypes.c_size_t),
+        ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+        ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+        ("PagefileUsage", ctypes.c_size_t),
+        ("PeakPagefileUsage", ctypes.c_size_t),
+    ]
+
+
+def _filetime_100ns(ft: _WIN_FILETIME) -> int:
+    return (int(ft.dwHighDateTime) << 32) | int(ft.dwLowDateTime)
+
+
+def _read_windows_self_rss_mb() -> float:
+    try:
+        kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+        counters = _WIN_PROCESS_MEMORY_COUNTERS()
+        counters.cb = ctypes.sizeof(_WIN_PROCESS_MEMORY_COUNTERS)
+        handle = kernel32.GetCurrentProcess()
+        fn = getattr(kernel32, "K32GetProcessMemoryInfo", None)
+        if fn is None:
+            fn = ctypes.windll.psapi.GetProcessMemoryInfo  # type: ignore[attr-defined]
+        if fn(ctypes.c_void_p(handle), ctypes.byref(counters), counters.cb):
+            return round(counters.WorkingSetSize / (1024.0 * 1024.0), 2)
+    except Exception:
+        pass
+    return 0.0
+
+
+def _read_windows_load(cpu_count: int) -> float:
+    """Estimate active-core load on Windows from GetSystemTimes busy/total delta across scans."""
+    global _WIN_SYS_PREV
+    try:
+        idle, kernel, user = _WIN_FILETIME(), _WIN_FILETIME(), _WIN_FILETIME()
+        if not ctypes.windll.kernel32.GetSystemTimes(ctypes.byref(idle), ctypes.byref(kernel), ctypes.byref(user)):  # type: ignore[attr-defined]
+            return 0.0
+        idle_t = _filetime_100ns(idle)
+        total_t = _filetime_100ns(kernel) + _filetime_100ns(user)
+        prev = _WIN_SYS_PREV
+        _WIN_SYS_PREV = (idle_t, total_t)
+        if prev is None:
+            return 0.0
+        d_total = total_t - prev[1]
+        d_idle = idle_t - prev[0]
+        if d_total <= 0:
+            return 0.0
+        busy_ratio = max(0.0, min(1.0, (d_total - d_idle) / float(d_total)))
+        return round(busy_ratio * max(1, cpu_count), 2)
+    except Exception:
+        return 0.0
+
+
+def _windows_process_metrics(pid: int, now_epoch: float, now_mono: float, cpu_count: int) -> tuple[float, int]:
+    """Read-only process uptime_sec and delta cpu_pct via Win32 GetProcessTimes."""
+    if pid <= 4:
+        return 0.0, 0
+    handle = 0
+    try:
+        kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+        try:
+            kernel32.OpenProcess.restype = ctypes.c_void_p
+        except AttributeError:
+            pass
+        handle = kernel32.OpenProcess(_WIN_PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+        if not handle:
+            return 0.0, 0
+        creation, exit_t, kernel, user = _WIN_FILETIME(), _WIN_FILETIME(), _WIN_FILETIME(), _WIN_FILETIME()
+        ok = kernel32.GetProcessTimes(
+            ctypes.c_void_p(handle),
+            ctypes.byref(creation),
+            ctypes.byref(exit_t),
+            ctypes.byref(kernel),
+            ctypes.byref(user),
+        )
+        if not ok:
+            return 0.0, 0
+        created_100ns = _filetime_100ns(creation)
+        uptime_sec = 0
+        if created_100ns > _WIN_EPOCH_100NS:
+            started_epoch = (created_100ns - _WIN_EPOCH_100NS) / 10_000_000.0
+            uptime_sec = max(0, int(now_epoch - started_epoch))
+        proc_100ns = _filetime_100ns(kernel) + _filetime_100ns(user)
+        prev = _WIN_CPU_PREV.get(pid)
+        _WIN_CPU_PREV[pid] = (proc_100ns, now_mono)
+        cpu_pct = 0.0
+        if prev is not None:
+            dt = now_mono - prev[1]
+            d_proc_sec = (proc_100ns - prev[0]) / 10_000_000.0
+            if dt >= 0.05 and d_proc_sec >= 0.0:
+                cpu_pct = round(min(100.0 * max(1, cpu_count), (d_proc_sec / dt) * 100.0), 1)
+        return cpu_pct, uptime_sec
+    except Exception:
+        return 0.0, 0
+    finally:
+        if handle:
+            try:
+                ctypes.windll.kernel32.CloseHandle(ctypes.c_void_p(handle))  # type: ignore[attr-defined]
+            except Exception:
+                pass
+
+
 def _read_self_rss_mb() -> float:
+    if platform.system().lower().startswith("win"):
+        return _read_windows_self_rss_mb()
     status_file = Path("/proc/self/status")
     if status_file.exists():
         for line in status_file.read_text(encoding="utf-8", errors="ignore").splitlines():
@@ -298,6 +417,11 @@ def _list_windows_processes() -> list[dict[str, Any]]:
         )
     except Exception:
         return []
+    watched = {n.lower() for spec in HARNESS_SPECS for n in spec.get("proc_names", ())}
+    now_epoch = time.time()
+    now_mono = time.monotonic()
+    cpu_count = os.cpu_count() or 1
+    live_pids: set[int] = set()
     procs: list[dict[str, Any]] = []
     reader = csv.reader(io.StringIO(out))
     for row in reader:
@@ -308,18 +432,25 @@ def _list_windows_processes() -> list[dict[str, Any]]:
             pid = int(row[1].strip())
             mem_digits = re.sub(r"[^0-9]", "", row[4])
             rss_mb = round(int(mem_digits) / 1024.0, 1) if mem_digits else 0.0
+            cpu_pct, uptime_sec = 0.0, 0
+            if not watched or comm.lower() in watched:
+                live_pids.add(pid)
+                cpu_pct, uptime_sec = _windows_process_metrics(pid, now_epoch, now_mono, cpu_count)
             procs.append(
                 {
                     "pid": pid,
                     "user": os.environ.get("USERNAME", "windows"),
                     "comm": comm,
-                    "cpu_pct": 0.0,
+                    "cpu_pct": cpu_pct,
                     "rss_mb": rss_mb,
-                    "uptime_sec": 0,
+                    "uptime_sec": uptime_sec,
                 }
             )
         except ValueError:
             continue
+    for stale_pid in list(_WIN_CPU_PREV):
+        if stale_pid not in live_pids:
+            _WIN_CPU_PREV.pop(stale_pid, None)
     return procs
 
 
@@ -408,25 +539,47 @@ def _list_running_launchd_labels() -> list[str]:
     return []
 
 
+def _openbot_config_dirs() -> list[Path]:
+    explicit = os.environ.get("SWARMCONTROL_OPENBOT_CONFIG", "").strip()
+    if explicit:
+        return [Path(explicit)]
+    dirs: list[Path] = [Path.home() / ".config/OpenBot"]
+    for env_var in ("APPDATA", "LOCALAPPDATA"):
+        val = os.environ.get(env_var, "").strip()
+        if val:
+            cand = Path(val) / "OpenBot"
+            if cand not in dirs:
+                dirs.append(cand)
+    return dirs
+
+
 def _managed_installations(root: Path) -> dict[str, list[str]]:
-    """Record executable versions, never inferring installation from an empty provider folder."""
+    """Record executable versions across POSIX and Windows layouts, never from an empty folder."""
     found: dict[str, list[str]] = {}
     if not root.is_dir():
         return found
     for spec in HARNESS_SPECS:
         for provider in spec["runtime_keys"]:
             for binary_name in dict.fromkeys([provider, *spec["bins"]]):
-                pattern = f"{provider}/*/*/bin/{binary_name}"
-                for exe in root.glob(pattern):
-                    version = exe.parents[1].name
-                    arch = exe.parents[2].name
-                    if (
-                        re.fullmatch(r"[0-9][A-Za-z0-9.+_-]{0,39}", version)
-                        and re.fullmatch(r"[A-Za-z0-9_-]{1,40}", arch)
-                        and exe.is_file()
-                        and os.access(exe, os.X_OK)
-                    ):
-                        found.setdefault(spec["id"], []).append(f"managed:{exe.relative_to(root)}")
+                stem = binary_name.removesuffix(".exe").removesuffix(".cmd")
+                for sub_tpl, depth in (("{p}/*/*/bin/{b}{ext}", 1), ("{p}/*/*/{b}{ext}", 0)):
+                    for ext in ("", ".exe", ".cmd"):
+                        pattern = sub_tpl.format(p=provider, b=stem, ext=ext)
+                        for exe in root.glob(pattern):
+                            version = exe.parents[depth].name
+                            arch = exe.parents[depth + 1].name
+                            is_win_bin = ext in (".exe", ".cmd")
+                            executable_ok = (os.name != "nt" and os.access(exe, os.X_OK)) if not is_win_bin else True
+                            if (
+                                re.fullmatch(r"[0-9][A-Za-z0-9.+_-]{0,39}", version)
+                                and re.fullmatch(r"[A-Za-z0-9_-]{1,40}", arch)
+                                and exe.is_file()
+                                and executable_ok
+                            ):
+                                tag = f"managed:{exe.relative_to(root).as_posix()}"
+                                bucket = found.setdefault(spec["id"], [])
+                                if tag not in bucket:
+                                    bucket.append(tag)
     return found
 
 
@@ -519,8 +672,13 @@ def collect_host_snapshot(agent_version: str = "0.3.0", host_id: str | None = No
     all_procs = _list_safe_processes()
     running_units = _list_running_systemd_units()
     launchd_labels = _list_running_launchd_labels()
-    config = Path(os.environ.get("SWARMCONTROL_OPENBOT_CONFIG") or Path.home() / ".config/OpenBot")
-    managed = _managed_installations(config / "provider-runtimes")
+    managed: dict[str, list[str]] = {}
+    for cfg_dir in _openbot_config_dirs():
+        for hid, items in _managed_installations(cfg_dir / "provider-runtimes").items():
+            bucket = managed.setdefault(hid, [])
+            for item in items:
+                if item not in bucket:
+                    bucket.append(item)
     workspace_roots = _configured_workspace_roots()
     openbot_agents_count = _count_openbot_workspaces()
 
@@ -590,10 +748,14 @@ def collect_host_snapshot(agent_version: str = "0.3.0", host_id: str | None = No
                 entry["workspace_agents"] = openbot_agents_count
             detected_harnesses.append(entry)
 
-    try:
-        load_1m = round(os.getloadavg()[0], 2)
-    except (AttributeError, OSError):
-        load_1m = 0.0
+    cpu_count = os.cpu_count() or 1
+    if platform.system().lower().startswith("win"):
+        load_1m = _read_windows_load(cpu_count)
+    else:
+        try:
+            load_1m = round(os.getloadavg()[0], 2)
+        except (AttributeError, OSError):
+            load_1m = 0.0
 
     mem_total_mb, mem_used_mb = _read_host_mem_mb()
     scan_ms = round((time.perf_counter() - t0) * 1000.0, 2)
@@ -604,7 +766,7 @@ def collect_host_snapshot(agent_version: str = "0.3.0", host_id: str | None = No
         "os_name": detect_os_platform(),
         "arch": platform.machine() or "unknown",
         "agent_version": agent_version,
-        "cpu_count": os.cpu_count() or 1,
+        "cpu_count": cpu_count,
         "load_1m": load_1m,
         "mem_total_mb": mem_total_mb,
         "mem_used_mb": mem_used_mb,

@@ -789,7 +789,14 @@ def project_rows(
                     if not (primary or extra):
                         output_scoped = False
                         break
-            if step_scoped and (project is None or output_scoped) and evidence_by_key is not None:
+            local_files = project is not None and bool(all_files)
+            if not step_scoped and local_files:
+                output_scoped = (step.get("literal_file_read") is True and len(paths) == 1
+                                 and step.get("output_reason") not in ("outside_scope", "protected", "capture_disabled"))
+            # Outside the working directory, a native file preview belongs to its
+            # one recorded operand. A multi-file result can contain private text.
+            single_local_file = local_files and len(paths) == 1
+            if (output_scoped or (project is None and step_scoped) or single_local_file) and evidence_by_key is not None:
                 ref = event_evidence.step_reference(host_id, session_id, step)
                 shared_paths = []
                 previews = [(field, item) for field in ("image_previews", "text_previews")
