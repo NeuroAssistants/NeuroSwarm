@@ -664,7 +664,7 @@ def _count_openbot_workspaces() -> int:
     return 0
 
 
-def collect_host_snapshot(agent_version: str = "0.3.0", host_id: str | None = None) -> dict[str, Any]:
+def collect_host_snapshot(agent_version: str = "0.4.0", host_id: str | None = None) -> dict[str, Any]:
     """Collect a low-overhead, read-only cross-platform host and harness telemetry snapshot."""
     t0 = time.perf_counter()
     hostname = socket.gethostname()

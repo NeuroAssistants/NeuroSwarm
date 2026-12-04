@@ -139,12 +139,15 @@ class MissionReleaseAcceptanceTests(ServerHarness):
                 db.execute("INSERT INTO projection_channel_messages VALUES (?, ?, ?, ?)",
                            (channel, key, number, json.dumps(message)))
 
+            db.execute("INSERT INTO projection_channel_messages VALUES (?, ?, ?, ?)", (
+                CHANNEL, "request-alpha", 0, json.dumps({"author": {"kind": "member"},
+                "message": {"text": "Review the invoice totals."}})))
             update(CHANNEL, "alpha", "msg_parent", "Compare both invoice batches.", 1)
             update(CHANNEL, "alpha-qa", "channel-reply-actual", "The monthly totals match.", 2,
                    agent="Verifier", parent="msg_parent")
             update(CHANNEL, "alpha-qa", "msg_internal", RAW_REASONING, 3, item_type="reasoning")
             update(CHANNEL, "alpha-qa", "msg_replaced", SUPERSEDED, 4, superseded=True)
-            update(CHANNEL, "alpha-qa", "msg_sensitive", f"Audit completed. API key: {FIXTURE_SECRET}", 5)
+            update(CHANNEL, "alpha-qa", "msg_sensitive", f"Audit completed. The second check passed. API key: {FIXTURE_SECRET}", 5)
             update(OTHER_CHANNEL, "outside", "msg_outside", PRIVATE_OTHER_CHANNEL, 6)
             update(CHANNEL, "beta", "msg_beta", "Different mission uses a separate ledger.", 7, agent="Analyst")
             update(CHANNEL, "alpha-qa", "channel-reply-other-mission", "See the coordination note.", 8,
@@ -173,6 +176,9 @@ class MissionReleaseAcceptanceTests(ServerHarness):
             for item in (RAW_REASONING, SUPERSEDED, FIXTURE_SECRET, PRIVATE_OTHER_CHANNEL, "unmatched-turn"):
                 self.assertNotIn(item, payload)
             events = {e["id"]: e for e in self.mission(data, "request-alpha")["events"]}
+            self.assertEqual(self.mission(data, "request-alpha")["request_excerpt"], "Review the invoice totals.")
+            self.assertEqual(self.mission(data, "request-beta")["request_excerpt"], "")
+            self.assertEqual(events["msg_sensitive"]["text"], "Audit completed.\nThe second check passed.")
             original = events["channel-reply-actual"]
             self.assertEqual((original["agent"], original["to"], original["reply"], original["task_id"]),
                              ("Verifier", "Coordinator", "msg_parent", "alpha-qa"))

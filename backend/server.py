@@ -53,6 +53,13 @@ from installer import render_install_script, render_powershell_install_script  #
 from validation import ValidationError, public_event_metadata, sanitize_event, sanitize_heartbeat, validate_host_id  # noqa: E402
 
 
+def bundled_observer_version():
+    source = (AGENT_DIR / "swarmcontrol_agent.py").read_text(encoding="utf-8")
+    match = re.search(r'^AGENT_VERSION = "(\d+\.\d+\.\d+)"$', source, re.MULTILINE)
+    return match.group(1) if match else None
+
+
+OBSERVER_VERSION = bundled_observer_version()
 SESSION_COOKIE = "sc_session"
 MAX_BODY_BYTES = 512 * 1024
 HOST_HEADER_RE = re.compile(r"^[A-Za-z0-9.-]{1,253}(:\d{1,5})?$|^\[[0-9A-Fa-f:.]+\](:\d{1,5})?$")
@@ -804,6 +811,7 @@ class SwarmControlHandler(BaseHTTPRequestHandler):
                 self._send_json(
                     {
                         "public_url": self._public_base_url(),
+                        "observer_version": OBSERVER_VERSION,
                         "digest": digest,
                         "hosts": hosts,
                         "alerts": alerts,

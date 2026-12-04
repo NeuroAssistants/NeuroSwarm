@@ -126,7 +126,7 @@ def _complete_prefix(value):
     return value[:end + 1]
 
 
-def _summary(value, limit):
+def _summary(value, limit, *, multiline=False):
     if not isinstance(value, str):
         return ""
     # SQL supplies one extra character to identify a cut record. Never display a
@@ -144,6 +144,7 @@ def _summary(value, limit):
     # Omit code spans and Markdown links, including their labels and destinations.
     value = re.sub(r"`[^`\n]*`|!?\[[^\]\n]*\]\([^\n)]*\)", "\n", value)
     parts = re.split(r"\n|(?<=[.!?;])\s+", value)
+    accepted = []
     for part in parts:
         part = " ".join(part.replace("**", "").split()).strip(" \t-#*:;")
         part = SALUTATION.sub("", part)
@@ -157,10 +158,13 @@ def _summary(value, limit):
         if (len(re.findall(r"[^\W\d_]+", part)) < 2 or part.lower().strip(".!") in GENERIC
                 or PRIVATE_LOCATION.search(part) or MACHINE_TEXT.search(part)):
             continue
-        if len(part) > limit:
-            part = part[:limit - 1].rsplit(" ", 1)[0].rstrip(",;:") + "…"
-        return part[0].upper() + part[1:]
-    return ""
+        accepted.append(part[0].upper() + part[1:])
+        if not multiline:
+            break
+    text = ("\n" if multiline else " ").join(accepted)
+    if len(text) > limit:
+        return text[:limit - 1].rsplit(" ", 1)[0].rstrip(",;:") + "…"
+    return text
 
 
 def _agent_name(name):

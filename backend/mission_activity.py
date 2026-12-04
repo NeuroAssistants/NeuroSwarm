@@ -25,6 +25,7 @@ SELECT m.message_id, json_extract(m.message_json, '$.author.name') AS agent,
           AND (parent.message_id GLOB 'channel-reply-*' OR parent.message_id GLOB 'channel-result-*'
               OR (parent.message_id GLOB 'msg_*' AND json_extract(parent.message_json,'$.message.itemType') IN ('commentary','final_answer')))
           THEN substr(json_extract(parent.message_json,'$.message.text'),1,2001) END AS parent_body,
+       substr(json_extract(prompt.message_json,'$.message.text'),1,2001) AS request_text,
        t.task_id, r.task_id AS root, json_extract(r.task_json,'$.requestMessageId') AS request, substr(json_extract(r.task_json, '$.instruction'),1,2001) AS objective,
        substr(json_extract(t.task_json, '$.instruction'),1,2001) AS task,
        json_extract(t.task_json, '$.state') AS state,
@@ -33,6 +34,10 @@ FROM recent m
 JOIN projection_channel_tasks t ON t.channel_id = :channel AND t.task_id = json_extract(m.message_json,'$.taskId')
 JOIN projection_channel_tasks r ON r.channel_id = :channel AND r.task_id = json_extract(t.task_json,'$.rootTaskId')
     AND r.task_id = json_extract(r.task_json,'$.rootTaskId')
+LEFT JOIN projection_channel_messages prompt ON prompt.channel_id = :channel
+    AND prompt.message_id = json_extract(r.task_json,'$.requestMessageId')
+    AND json_extract(prompt.message_json,'$.author.kind') = 'member'
+    AND coalesce(json_extract(prompt.message_json,'$.superseded'),0) = 0
 LEFT JOIN projection_channel_messages parent ON parent.channel_id = :channel
     AND parent.message_id = json_extract(m.message_json,'$.message.replyToMessageId')
 LEFT JOIN projection_agents owner ON owner.agent_id = json_extract(t.task_json,'$.ownerAgentId')
@@ -74,6 +79,7 @@ def channel_missions(conn, channel):
         if not mid or not identifier(row["task_id"]):
             continue
         item = missions.setdefault(mid, {"id": mid, "source": "Shared channel",
+            "request_excerpt": _summary(row["request_text"], 360),
             "title": _summary(row["objective"], 160) or "Assigned mission", "events": []})
         key = row["message_id"]
         kind = "Reply" if row["reply"] else "Result" if key.startswith("channel-result-") else "Update"
@@ -84,7 +90,7 @@ def channel_missions(conn, channel):
                     "bloqueo": "Blocker", "problema": "Problem", "problem": "Problem"}.get(label, kind)
         item["events"].append({"kind": kind, "agent": _agent_name(row["agent"]),
             "to": _agent_name(row["recipient"]) if row["recipient"] else "",
-            "time": _epoch(row["stamp"]), "text": _summary(row["body"], 360),
+            "time": _epoch(row["stamp"]), "text": _summary(row["body"], 1200, multiline=True),
             "id": key, "reply": row["reply"] or "", "parent_text": _summary(row["parent_body"], 240), "task_id": row["task_id"],
             "task": _summary(row["task"], 120), "owner": _agent_name(row["owner"]),
             "state": row["state"] if row["state"] in STATES else ""})

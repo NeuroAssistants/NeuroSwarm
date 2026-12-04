@@ -126,6 +126,10 @@ class CaptureSettingsTests(unittest.TestCase):
                       note: !!src.querySelector('p')}]; })))()""")
                 self.assertEqual(got["full-box"]["switches"], {"activity": "On", "commands": "On", "command_output": "On",
                                                               "file_previews": "On", "line_survival": "Off"})
+                self.assertIn("0.2.0 → 0.4.0", pg.eval("document.querySelector('[data-inventory*=old-box] summary').textContent"))
+                self.assertIn("Observer 0.4.0 · Up to date", pg.eval("document.querySelector('#hosts-list').textContent"))
+                self.assertIn("install.ps1", pg.eval("observerNotice({os_name:'Windows',agent_version:'0.3.0'}, '0.4.0')"))
+                self.assertNotIn("install.sh", pg.eval("observerNotice({os_name:'Linux',agent_version:'0.10.0'}, '0.4.0')"))
                 self.assertIn("2 shared folders", got["full-box"]["when"])
                 self.assertIn("reported", got["full-box"]["when"])
                 self.assertEqual(got["quiet-box"]["switches"]["command_output"], "Off")
