@@ -4,6 +4,17 @@ This guide documents the **publication order**, **reversible upgrade procedure**
 
 ---
 
+## Observer 0.4.0
+
+Open **Hosts** and expand **Observer update available** on the machine you want to update.
+The console compares its downloadable observer with the version from each machine’s last heartbeat.
+Run the displayed command on that host. For a system service or a custom installation, use the matching procedure below.
+The next heartbeat changes the status to **Up to date**.
+
+Under **Recent events → Agent updates by request**, a shared update links to its mission.
+When the shared channel contains the original user message, the console displays a redacted excerpt.
+A reported decision can include the reason its author chose to share.
+
 ## 1. Publication Order (Critical)
 
 Deploy the updated NeuroSwarm console **before** upgrading any remote observers:

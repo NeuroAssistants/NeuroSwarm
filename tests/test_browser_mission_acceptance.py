@@ -69,6 +69,9 @@ class MissionBrowserAcceptanceTests(unittest.TestCase):
                 page.click("#login-form button[type=submit]")
                 selector = "#mission-preview a[href*='reconcile']"
                 page.wait(f"!!document.querySelector({json.dumps(selector)})")
+                updates = page.eval("document.querySelector('#agent-updates').textContent")
+                self.assertIn("Both batches share a cutoff date.", updates)
+                self.assertNotIn("PRIVATE QA INNER TEXT", updates)
                 link = page.eval(f"document.querySelector({json.dumps(selector)}).href")
                 page.goto(link)
                 page.wait("document.querySelector('#objective').innerText === 'reconcile'")

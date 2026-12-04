@@ -290,6 +290,8 @@ const MISSION_PREVIEW_LOADING = '<h3 class="mp-heading">Latest missions</h3><ol 
 function clearOrgViews() {
   const preview = document.getElementById("mission-preview");
   if (preview) { preview.classList.remove("hidden"); preview.innerHTML = MISSION_PREVIEW_LOADING; delete preview.dataset.rendered; }
+  const updates = document.getElementById("agent-updates");
+  if (updates) updates.textContent = "";
   workBoardRequest++;
   sessionState.collabInitialized = false;
   sessionState.links = { version: "1", by_task: {}, by_session: {} };
@@ -500,7 +502,7 @@ async function loadAll() {
     renderOnboarding(overview.hosts || []);
     renderDigest(overview.digest || {});
     renderAlerts(overview.alerts || []);
-    renderHosts(overview.hosts || []);
+    renderHosts(overview.hosts || [], overview.observer_version);
     renderEvents(overview.events || []);
     loadWorkBoard(overview.events || []);
     renderAudit(overview.audit || []);
@@ -730,7 +732,26 @@ function renderCaptureSettings(h) {
   return `<h4 class="host-subhead">Capture settings</h4><div class="capture-settings">${rows}</div>`;
 }
 
-function renderHosts(hosts) {
+function observerNotice(host, available, expanded = new Set()) {
+  const installed = host.agent_version;
+  const parse = value => typeof value === "string" && /^\d{1,9}\.\d{1,9}\.\d{1,9}$/.test(value)
+    ? value.split(".").map(Number) : null;
+  const current = parse(installed);
+  const target = parse(available);
+  if (!current || !target) return '<p class="small">Observer version unavailable</p>';
+  const index = current.findIndex((n, i) => n !== target[i]);
+  if (index < 0 || current[index] > target[index]) return `<p class="small">Observer ${esc(installed)} · ${index < 0 ? "Up to date" : "Newer than console"}</p>`;
+  const windows = /windows/i.test(host.os_name);
+  const origin = window.location.origin;
+  const command = windows
+    ? `$env:SWARMCONTROL_UPGRADE = '1'\ntry { irm -ErrorAction Stop '${origin}/install.ps1' | iex } finally { Remove-Item Env:SWARMCONTROL_UPGRADE -ErrorAction SilentlyContinue }`
+    : `curl -fsSL '${origin}/install.sh' | bash -s -- --upgrade`;
+  return `<details data-inventory="${esc("upgrade:" + host.host_id)}" ${expanded.has("upgrade:" + host.host_id) ? "open" : ""}><summary>Observer update available · ${esc(installed)} → ${esc(available)}</summary>
+    <p>Run in ${windows ? "PowerShell" : "a shell"} as the account that installed this observer. The next heartbeat confirms its version.</p>
+    <pre>${esc(command)}</pre>${windows ? "" : "<p>For a system service, append <code>--install-dir /actual/install/path --no-service</code>, then restart its existing service after a successful upgrade.</p>"}</details>`;
+}
+
+function renderHosts(hosts, available) {
   const el = document.getElementById("hosts-list");
   if (!hosts.length) {
     el.innerHTML = `<div class="muted small">No hosts reporting for this organization yet. Use <a href="#enrollment">Install &amp; enroll</a> to connect your first Linux, macOS, or Windows machine.</div>`;
@@ -778,6 +799,7 @@ function renderHosts(hosts) {
             </div>
             <span class="pill ${safeClass(h.status, "waiting")}">${esc(h.status)}</span>
           </div>
+          ${observerNotice(h, available, expanded)}
           <div class="host-meters" aria-label="Host resource utilization">
             <div class="meter-row">
               <div class="meter-head"><span>RAM</span><strong>${Math.round(memUsed)} / ${Math.round(memTotal)} MB (${memPct}%)</strong></div>
@@ -1342,6 +1364,7 @@ async function loadWorkBoard(events) {
     if (request !== workBoardRequest || appView.classList.contains("hidden")) return;
     sessionState.links = board.links && typeof board.links === "object" ? board.links : { version: "1", by_task: {}, by_session: {} };
     renderMissionPreview(board.missions || []);
+    renderAgentUpdates(board.missions || []);
     const urlTask = new URLSearchParams(window.location.search).get("task") || "";
     if (urlTask && !sessionState.focusedTaskId) sessionState.focusedTaskId = urlTask;
     renderReturnBanner();
@@ -1407,10 +1430,27 @@ async function loadWorkBoard(events) {
       return;
     }
     const preview = document.getElementById("mission-preview");
+    const updates = document.getElementById("agent-updates");
+    if (updates) updates.textContent = "Agent updates unavailable.";
     if (preview?.querySelector(".mp-skeleton")) preview.classList.add("hidden");   // no data: no empty placeholders
     document.dispatchEvent(new CustomEvent("agent-reports", { detail: { reports: events } }));
     el.innerHTML = renderCollaboration(null, new Set(), false) + "<h3>Recent agent reports</h3>" + renderWorkReports(events, new Set());
   }
+}
+
+function renderAgentUpdates(missions) {
+  const el = document.getElementById("agent-updates");
+  if (!el) return;
+  const rows = missions.flatMap(mission => mission.events
+    .filter(event => event.text && ["Update", "Decision", "Blocker", "Problem", "Agent message", "Reply"].includes(event.kind))
+    .map(event => ({mission, event})));
+  rows.sort((a, b) => b.event.time - a.event.time);
+  el.innerHTML = rows.slice(0, 20).map(({mission, event}) => {
+    const href = "/missions?" + new URLSearchParams({mission: mission.source + "/" + mission.id});
+    return `<article><strong>${esc(event.agent)} · ${esc(event.kind)}</strong>
+      <p>${esc(event.text)}</p>${event.reason ? `<p>Reported reason: ${esc(event.reason)}</p>` : ""}
+      <a href="${esc(href)}">${mission.request_excerpt ? "User request" : "Mission"} · ${esc(mission.request_excerpt || mission.title)}</a></article>`;
+  }).join("") || '<p class="muted small">No shared agent updates for this organization.</p>';
 }
 
 function renderEvents(events) {

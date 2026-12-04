@@ -28,7 +28,7 @@ from activity_shipper import (  # noqa: E402
 from detector import collect_host_snapshot, detect_os_platform  # noqa: E402
 
 
-AGENT_VERSION = "0.3.0"
+AGENT_VERSION = "0.4.0"
 DEFAULT_MAX_REJECT_RETRIES = 3
 MAX_PENDING_CHUNKS = 20
 MAX_PENDING_BYTES = 4 * 1024 * 1024
